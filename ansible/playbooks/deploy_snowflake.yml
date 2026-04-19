@@ -1,0 +1,206 @@
+---
+# Deploy Snowflake Schema Changes
+# Handles: DDL migrations, warehouse resizing, role/privilege grants
+# Uses SnowSQL CLI or Snowflake Python connector depending on environment
+# Supports Bronze/Silver/Gold Medallion layer deployments
+
+- name: Deploy Snowflake Schema Migration
+  hosts: localhost
+  gather_facts: true
+  vars:
+    migration_name: "{{ migration_name | default('unnamed_migration') }}"
+    migration_file: "{{ migration_file | default('') }}"
+    snowflake_account: "{{ lookup('env', 'SNOWFLAKE_ACCOUNT') }}"
+    snowflake_user: "{{ lookup('env', 'SNOWFLAKE_USER') }}"
+    snowflake_password: "{{ lookup('env', 'SNOWFLAKE_PASSWORD') }}"
+    snowflake_warehouse: "{{ snowflake_warehouse | default(lookup('env', 'SNOWFLAKE_WAREHOUSE')) }}"
+    snowflake_database: "{{ snowflake_database | default('RAW_DB') }}"
+    snowflake_schema: "{{ snowflake_schema | default('PUBLIC') }}"
+    snowflake_role: "{{ snowflake_role | default('SYSADMIN') }}"
+    backup_dir: "/tmp/snowflake_backups"
+    dry_run: "{{ dry_run | default(false) }}"
+
+  pre_tasks:
+    - name: Validate required variables
+      fail:
+        msg: "Required variable '{{ item }}' is not set"
+      when: vars[item] == ''
+      loop:
+        - snowflake_account
+        - snowflake_user
+        - snowflake_password
+        - snowflake_warehouse
+
+    - name: Check SnowSQL availability
+      command: snowsql --version
+      register: snowsql_check
+      ignore_errors: true
+      changed_when: false
+
+    - name: Ensure backup directory exists
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: '0750'
+
+    - name: Log migration plan
+      debug:
+        msg: |
+          Snowflake Migration Plan
+          Account:    {{ snowflake_account }}
+          Database:   {{ snowflake_database }}
+          Schema:     {{ snowflake_schema }}
+          Warehouse:  {{ snowflake_warehouse }}
+          Migration:  {{ migration_name }}
+          Dry Run:    {{ dry_run }}
+
+  tasks:
+    # ── Pre-migration: Suspend Warehouse to reset credit timer ─────────────
+    - name: Suspend Snowflake warehouse before migration
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          -q "ALTER WAREHOUSE {{ snowflake_warehouse }} SUSPEND;" \
+          -o exit_on_error=true
+      no_log: true
+      register: suspend_result
+      ignore_errors: true  # OK if already suspended
+      when: snowsql_check.rc == 0
+
+    # ── Capture current DDL for rollback ───────────────────────────────────
+    - name: Export current table DDL (for rollback reference)
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          -q "SELECT GET_DDL('SCHEMA', '{{ snowflake_schema }}');" \
+          -o output_file={{ backup_dir }}/pre_{{ migration_name }}_{{ ansible_date_time.epoch }}.sql \
+          -o exit_on_error=true
+      no_log: true
+      when: snowsql_check.rc == 0
+
+    # ── Resume Warehouse for migration ─────────────────────────────────────
+    - name: Resume warehouse
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          -q "ALTER WAREHOUSE {{ snowflake_warehouse }} RESUME IF SUSPENDED;" \
+          -o exit_on_error=true
+      no_log: true
+      when: snowsql_check.rc == 0
+
+    # ── Execute Migration ──────────────────────────────────────────────────
+    - name: Execute Snowflake migration (dry-run check)
+      debug:
+        msg: "DRY RUN — would execute: {{ migration_file }}"
+      when: dry_run | bool
+
+    - name: Execute Snowflake migration
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          --schemaname {{ snowflake_schema }} \
+          --rolename {{ snowflake_role }} \
+          -f {{ migration_file }} \
+          -o exit_on_error=true \
+          -o output_file={{ backup_dir }}/migration_output_{{ migration_name }}_{{ ansible_date_time.epoch }}.log
+      no_log: true
+      register: migration_result
+      failed_when: migration_result.rc != 0
+      when: not (dry_run | bool) and snowsql_check.rc == 0
+
+    # ── Post-Migration Validation ──────────────────────────────────────────
+    - name: Validate schema objects post-migration
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          -q "SHOW TABLES IN SCHEMA {{ snowflake_database }}.{{ snowflake_schema }};" \
+          -o exit_on_error=true
+      no_log: true
+      register: post_tables
+      when: snowsql_check.rc == 0
+
+    - name: Update table statistics (ANALYZE equivalent)
+      shell: |
+        snowsql \
+          -a {{ snowflake_account }} \
+          -u {{ snowflake_user }} \
+          --password "{{ snowflake_password }}" \
+          -w {{ snowflake_warehouse }} \
+          -d {{ snowflake_database }} \
+          -q "SELECT SYSTEM$CLUSTERING_INFORMATION('{{ snowflake_schema }}');" \
+          -o exit_on_error=true
+      no_log: true
+      ignore_errors: true
+      when: snowsql_check.rc == 0
+
+    # ── Fallback: Python connector if SnowSQL not available ────────────────
+    - name: Execute migration via Python connector (fallback)
+      shell: |
+        python3 -c "
+        import snowflake.connector, os
+        conn = snowflake.connector.connect(
+            account='{{ snowflake_account }}',
+            user='{{ snowflake_user }}',
+            password='{{ snowflake_password }}',
+            warehouse='{{ snowflake_warehouse }}',
+            database='{{ snowflake_database }}',
+            schema='{{ snowflake_schema }}',
+            role='{{ snowflake_role }}'
+        )
+        cur = conn.cursor()
+        with open('{{ migration_file }}') as f:
+            sql_commands = f.read().split(';')
+        for cmd in sql_commands:
+            cmd = cmd.strip()
+            if cmd:
+                cur.execute(cmd)
+                print(f'Executed: {cmd[:80]}...')
+        conn.close()
+        print('Migration complete')
+        "
+      no_log: true
+      register: python_migration_result
+      when: snowsql_check.rc != 0 and not (dry_run | bool)
+
+  rescue:
+    - name: Migration FAILED — log error
+      debug:
+        msg: "Snowflake migration '{{ migration_name }}' FAILED. Manual review required."
+
+    - name: Fail the play
+      fail:
+        msg: "Snowflake migration failed. Backup DDL saved at {{ backup_dir }}"
+
+  post_tasks:
+    - name: Migration summary
+      debug:
+        msg: |
+          ═══════════════════════════════════════════
+          Snowflake Migration Summary
+          ═══════════════════════════════════════════
+          Name:       {{ migration_name }}
+          Account:    {{ snowflake_account }}
+          Database:   {{ snowflake_database }}.{{ snowflake_schema }}
+          Status:     {{ 'DRY RUN - no changes made' if dry_run else 'SUCCESS' }}
+          Output Log: {{ backup_dir }}/migration_output_{{ migration_name }}_{{ ansible_date_time.epoch }}.log
+          ═══════════════════════════════════════════

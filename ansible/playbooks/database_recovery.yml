@@ -1,0 +1,194 @@
+---
+# Database Recovery Playbook
+# Triggered automatically by the Python RecoveryHandler or manually by on-call engineers.
+# Supports: PostgreSQL service restart, connection pool reset, index rebuild, replication resync
+
+- name: Database Emergency Recovery
+  hosts: "{{ target_hosts | default('postgres_servers') }}"
+  gather_facts: true
+  become: true
+  vars:
+    recovery_action: "{{ recovery_action | default('health_check') }}"
+    db_name: "{{ db_name | default('production_db') }}"
+    db_user: "{{ db_user | default('postgres') }}"
+    db_host: "{{ db_host | default('localhost') }}"
+    db_port: "{{ db_port | default(5432) }}"
+    incident_id: "{{ incident_id | default(ansible_date_time.epoch) }}"
+    notify_slack: "{{ notify_slack | default(true) }}"
+
+  pre_tasks:
+    - name: Log recovery start
+      debug:
+        msg: |
+          ⚠️  RECOVERY INITIATED
+          Action:     {{ recovery_action }}
+          Database:   {{ db_name }}
+          Incident:   {{ incident_id }}
+          Host:       {{ inventory_hostname }}
+          Timestamp:  {{ ansible_date_time.iso8601 }}
+
+    - name: Capture pre-recovery system state
+      shell: |
+        echo "=== Active connections ===" && \
+        sudo -u postgres psql -d {{ db_name }} -c \
+          "SELECT state, count(*) FROM pg_stat_activity GROUP BY state;" && \
+        echo "=== System load ===" && \
+        uptime && \
+        echo "=== Disk usage ===" && \
+        df -h /var/lib/postgresql
+      register: pre_recovery_state
+      ignore_errors: true
+      become_user: postgres
+
+    - name: Log pre-recovery state
+      debug:
+        msg: "{{ pre_recovery_state.stdout }}"
+
+  tasks:
+    # ── Action: health_check (default — non-destructive) ──────────────────
+    - name: "[health_check] Verify PostgreSQL service status"
+      systemd:
+        name: postgresql
+      register: pg_service
+      when: recovery_action == 'health_check'
+
+    - name: "[health_check] Report service state"
+      debug:
+        msg: "PostgreSQL service: {{ pg_service.status.ActiveState }}"
+      when: recovery_action == 'health_check'
+
+    # ── Action: restart_service ───────────────────────────────────────────
+    - name: "[restart_service] Stop PostgreSQL gracefully"
+      systemd:
+        name: postgresql
+        state: stopped
+      when: recovery_action == 'restart_service'
+
+    - name: "[restart_service] Wait for connections to drain (30s)"
+      pause:
+        seconds: 30
+      when: recovery_action == 'restart_service'
+
+    - name: "[restart_service] Start PostgreSQL"
+      systemd:
+        name: postgresql
+        state: started
+        enabled: true
+      when: recovery_action == 'restart_service'
+      register: restart_result
+
+    - name: "[restart_service] Verify service came up"
+      wait_for:
+        host: "{{ db_host }}"
+        port: "{{ db_port }}"
+        timeout: 60
+        state: started
+      when: recovery_action == 'restart_service'
+
+    # ── Action: reset_connections ─────────────────────────────────────────
+    - name: "[reset_connections] Terminate idle connections"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c \
+          "SELECT pg_terminate_backend(pid)
+           FROM pg_stat_activity
+           WHERE datname = '{{ db_name }}'
+             AND pid <> pg_backend_pid()
+             AND state IN ('idle', 'idle in transaction');"
+      when: recovery_action == 'reset_connections'
+      register: connection_reset
+      become_user: postgres
+
+    - name: "[reset_connections] Report terminated connections"
+      debug:
+        msg: "{{ connection_reset.stdout }}"
+      when: recovery_action == 'reset_connections'
+
+    # ── Action: rebuild_indexes ───────────────────────────────────────────
+    - name: "[rebuild_indexes] List bloated indexes"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c \
+          "SELECT schemaname, tablename, indexname,
+                  pg_size_pretty(pg_relation_size(indexrelid)) AS size
+           FROM pg_stat_user_indexes
+           WHERE idx_scan = 0
+             AND pg_relation_size(indexrelid) > 10 * 1024 * 1024
+           ORDER BY pg_relation_size(indexrelid) DESC LIMIT 10;"
+      when: recovery_action == 'rebuild_indexes'
+      register: bloated_indexes
+      become_user: postgres
+
+    - name: "[rebuild_indexes] Report bloated indexes"
+      debug:
+        msg: "{{ bloated_indexes.stdout }}"
+      when: recovery_action == 'rebuild_indexes'
+
+    - name: "[rebuild_indexes] REINDEX DATABASE (CONCURRENTLY)"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} \
+          -c "REINDEX DATABASE CONCURRENTLY {{ db_name }};"
+      when: recovery_action == 'rebuild_indexes'
+      become_user: postgres
+      async: 3600
+      poll: 30
+
+    # ── Action: resync_replication ────────────────────────────────────────
+    - name: "[resync_replication] Check replication lag"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c \
+          "SELECT now() - pg_last_xact_replay_timestamp() AS replication_lag,
+                  pg_is_in_recovery();"
+      when: recovery_action == 'resync_replication'
+      register: replication_check
+      become_user: postgres
+
+    - name: "[resync_replication] Trigger checkpoint on primary"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c "CHECKPOINT;"
+      when: recovery_action == 'resync_replication'
+      become_user: postgres
+      ignore_errors: true
+
+    - name: "[resync_replication] Reload pg_wal_replay"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c "SELECT pg_wal_replay_resume();"
+      when: recovery_action == 'resync_replication'
+      become_user: postgres
+      ignore_errors: true
+
+    # ── Action: vacuum_analyze ────────────────────────────────────────────
+    - name: "[vacuum_analyze] Run VACUUM ANALYZE"
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} -c "VACUUM ANALYZE;"
+      when: recovery_action == 'vacuum_analyze'
+      become_user: postgres
+      async: 1800
+      poll: 30
+      register: vacuum_result
+
+    - name: "[vacuum_analyze] Report result"
+      debug:
+        msg: "VACUUM ANALYZE completed. RC={{ vacuum_result.rc }}"
+      when: recovery_action == 'vacuum_analyze'
+
+  post_tasks:
+    - name: Capture post-recovery state
+      shell: |
+        sudo -u postgres psql -d {{ db_name }} \
+          -c "SELECT state, count(*) FROM pg_stat_activity GROUP BY state;"
+      register: post_recovery_state
+      ignore_errors: true
+      become_user: postgres
+
+    - name: Recovery summary
+      debug:
+        msg: |
+          ═══════════════════════════════════════════
+          Recovery Summary
+          ═══════════════════════════════════════════
+          Incident:   {{ incident_id }}
+          Action:     {{ recovery_action }}
+          Database:   {{ db_name }}
+          Host:       {{ inventory_hostname }}
+          Status:     COMPLETED
+          Post-State: {{ post_recovery_state.stdout | default('N/A') }}
+          ═══════════════════════════════════════════

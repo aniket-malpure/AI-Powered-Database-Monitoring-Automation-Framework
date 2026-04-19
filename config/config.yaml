@@ -1,0 +1,102 @@
+---
+# AI-Powered Database Monitoring & Automation Framework
+# Configuration File
+
+monitoring:
+  poll_interval_seconds: 30          # How often to poll DB health
+  slow_query_threshold_ms: 2000      # Flag queries slower than this
+  connection_timeout_seconds: 10
+  max_retries: 3
+  retry_delay_seconds: 5
+
+databases:
+  postgresql:
+    enabled: true
+    host: "${POSTGRES_HOST}"
+    port: 5432
+    user: "${POSTGRES_USER}"
+    password: "${POSTGRES_PASSWORD}"
+    databases:
+      - name: "production_db"
+        schema: "public"
+        critical: true
+      - name: "analytics_db"
+        schema: "public"
+        critical: false
+
+  snowflake:
+    enabled: true
+    account: "${SNOWFLAKE_ACCOUNT}"
+    user: "${SNOWFLAKE_USER}"
+    password: "${SNOWFLAKE_PASSWORD}"
+    warehouse: "${SNOWFLAKE_WAREHOUSE}"
+    databases:
+      - name: "RAW_DB"
+        critical: true
+      - name: "ANALYTICS_DB"
+        critical: false
+
+  mssql:
+    enabled: true
+    host: "${MSSQL_HOST}"
+    port: 1433
+    user: "${MSSQL_USER}"
+    password: "${MSSQL_PASSWORD}"
+    databases:
+      - name: "TradingDB"
+        critical: true
+
+fivetran:
+  enabled: true
+  api_key: "${FIVETRAN_API_KEY}"
+  api_secret: "${FIVETRAN_API_SECRET}"
+  replication_lag_threshold_minutes: 15   # Alert if lag exceeds this
+  check_interval_seconds: 60
+  auto_restart_enabled: true
+  max_auto_restarts: 3                    # Before escalating to human
+
+alerts:
+  slack:
+    enabled: true
+    webhook_url: "${SLACK_WEBHOOK_URL}"
+    channels:
+      critical: "#db-incidents"
+      warning: "#db-monitoring"
+      info: "#db-health"
+
+  email:
+    enabled: true
+    smtp_host: "${SMTP_HOST}"
+    smtp_port: 587
+    user: "${SMTP_USER}"
+    password: "${SMTP_PASSWORD}"
+    to: "${ALERT_EMAIL_TO}"
+    severity_threshold: "critical"       # Only email on critical alerts
+
+  deduplication_window_minutes: 15       # Suppress duplicate alerts
+
+llm:
+  model: "claude-sonnet-4-20250514"
+  max_tokens: 2000
+  triage_enabled: true
+  # Automatically enrich alerts with LLM root-cause analysis
+  enrich_on_severities: ["critical", "warning"]
+
+ansible:
+  playbooks_dir: "ansible/playbooks"
+  inventory_file: "ansible/inventory/hosts.ini"
+  vault_password_file: "${ANSIBLE_VAULT_PASSWORD_FILE}"
+  timeout_seconds: 300
+
+dashboard:
+  host: "0.0.0.0"
+  port: 5000
+  refresh_interval_seconds: 10
+  history_hours: 24                      # How much history to show
+
+health_thresholds:
+  cpu_pct: 85
+  memory_pct: 90
+  disk_pct: 80
+  connection_pool_pct: 80               # Alert when > 80% connections used
+  replication_lag_seconds: 60

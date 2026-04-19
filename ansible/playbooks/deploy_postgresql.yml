@@ -1,0 +1,164 @@
+---
+# Deploy PostgreSQL Schema Changes
+# Supports: DDL migrations, index creation, stored function updates
+# Rollback: Automatically restores from pre-migration backup on failure
+# Zero-downtime: Uses pg_dump + transactional DDL where possible
+
+- name: Deploy PostgreSQL Schema Migration
+  hosts: postgres_servers
+  gather_facts: true
+  become: false
+  vars:
+    migration_name: "{{ migration_name | default('unnamed_migration') }}"
+    migration_file: "{{ migration_file | default('') }}"
+    db_host: "{{ db_host | default('localhost') }}"
+    db_port: "{{ db_port | default(5432) }}"
+    db_name: "{{ db_name | default('production_db') }}"
+    db_user: "{{ db_user | default('postgres') }}"
+    backup_dir: "/tmp/pg_backups"
+    rollback_enabled: "{{ rollback_enabled | default(true) }}"
+    lock_timeout_ms: "{{ lock_timeout_ms | default(5000) }}"
+
+  pre_tasks:
+    - name: Validate migration file exists
+      stat:
+        path: "{{ migration_file }}"
+      register: migration_stat
+      when: migration_file != ''
+
+    - name: Fail if migration file not found
+      fail:
+        msg: "Migration file '{{ migration_file }}' does not exist"
+      when: migration_file != '' and not migration_stat.stat.exists
+
+    - name: Ensure backup directory exists
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: '0750'
+
+    - name: Record pre-migration schema hash (change detection)
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -t -c "SELECT md5(string_agg(column_name || data_type, ',' ORDER BY table_name, column_name))
+                 FROM information_schema.columns
+                 WHERE table_schema = 'public';"
+      register: pre_schema_hash
+      no_log: true
+
+    - name: Log migration start
+      debug:
+        msg: >
+          Starting migration '{{ migration_name }}' on {{ db_name }}
+          | Pre-schema hash: {{ pre_schema_hash.stdout | trim }}
+          | Timestamp: {{ ansible_date_time.iso8601 }}
+
+  tasks:
+    # ── Active Connection Check ────────────────────────────────────────────
+    - name: Check active connections before migration
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -t -c "SELECT count(*) FROM pg_stat_activity WHERE datname = '{{ db_name }}' AND state = 'active';"
+      register: active_connections
+      no_log: true
+
+    - name: Warn if high active connections
+      debug:
+        msg: "WARNING: {{ active_connections.stdout | trim }} active connections — migration may experience lock waits"
+      when: active_connections.stdout | trim | int > 20
+
+    # ── Schema Backup ─────────────────────────────────────────────────────
+    - name: Create pre-migration schema backup
+      shell: |
+        PGPASSWORD="{{ db_password }}" pg_dump \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} \
+          -d {{ db_name }} --schema-only \
+          -f {{ backup_dir }}/pre_{{ migration_name }}_{{ ansible_date_time.epoch }}.sql
+      no_log: true
+      when: rollback_enabled | bool
+      register: backup_result
+
+    - name: Confirm backup created
+      stat:
+        path: "{{ backup_dir }}/pre_{{ migration_name }}_{{ ansible_date_time.epoch }}.sql"
+      register: backup_stat
+      when: rollback_enabled | bool
+
+    # ── Run Migration ──────────────────────────────────────────────────────
+    - name: Execute schema migration with lock timeout
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -v ON_ERROR_STOP=1 \
+          -c "SET lock_timeout = '{{ lock_timeout_ms }}ms'; SET statement_timeout = '300000ms';" \
+          -f {{ migration_file }}
+      no_log: true
+      register: migration_result
+      failed_when: migration_result.rc != 0
+
+    - name: Log migration result
+      debug:
+        msg: "Migration '{{ migration_name }}' executed successfully | RC={{ migration_result.rc }}"
+
+    # ── Post-Migration Validation ──────────────────────────────────────────
+    - name: Run post-migration schema hash check
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -t -c "SELECT md5(string_agg(column_name || data_type, ',' ORDER BY table_name, column_name))
+                 FROM information_schema.columns
+                 WHERE table_schema = 'public';"
+      register: post_schema_hash
+      no_log: true
+
+    - name: Validate schema changed (migration had effect)
+      debug:
+        msg: >
+          Schema hash: {{ pre_schema_hash.stdout | trim }} → {{ post_schema_hash.stdout | trim }}
+          {{ 'CHANGED ✓' if pre_schema_hash.stdout != post_schema_hash.stdout else 'UNCHANGED (migration may be idempotent)' }}
+
+    - name: Run ANALYZE on affected tables
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -c "ANALYZE;"
+      no_log: true
+
+  rescue:
+    - name: Migration FAILED — starting rollback
+      debug:
+        msg: "Migration '{{ migration_name }}' failed — initiating rollback from backup"
+
+    - name: Restore schema from backup
+      shell: |
+        PGPASSWORD="{{ db_password }}" psql \
+          -h {{ db_host }} -p {{ db_port }} -U {{ db_user }} -d {{ db_name }} \
+          -f {{ backup_dir }}/pre_{{ migration_name }}_{{ ansible_date_time.epoch }}.sql
+      no_log: true
+      when: rollback_enabled | bool and backup_stat is defined and backup_stat.stat.exists
+      register: rollback_result
+
+    - name: Log rollback status
+      debug:
+        msg: "Rollback {{ 'SUCCEEDED' if rollback_result.rc == 0 else 'FAILED — manual intervention required' }}"
+      when: rollback_result is defined
+
+    - name: Fail the play after rollback
+      fail:
+        msg: "Migration '{{ migration_name }}' failed and was rolled back. Check PostgreSQL logs."
+
+  post_tasks:
+    - name: Report migration summary
+      debug:
+        msg: |
+          ═══════════════════════════════════════════
+          Migration Summary
+          ═══════════════════════════════════════════
+          Name:       {{ migration_name }}
+          Database:   {{ db_name }} on {{ db_host }}
+          Status:     SUCCESS
+          Duration:   {{ ansible_date_time.epoch }}
+          Schema:     {{ pre_schema_hash.stdout | trim }} → {{ post_schema_hash.stdout | trim }}
+          ═══════════════════════════════════════════
